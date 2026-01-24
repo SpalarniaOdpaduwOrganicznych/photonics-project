@@ -1,0 +1,12 @@
+# Placeholder based on Green (2008) style Si optical constants (PV literature).
+# Replace with full tabulated dataset for final results/report.
+250,1.665,3.665
+300,4.295,0.045
+400,5.570,0.387
+500,4.305,0.044
+600,3.879,0.020
+700,3.742,0.012
+800,3.673,0.008
+900,3.628,0.006
+1000,3.595,0.004
+1100,3.570,0.002
