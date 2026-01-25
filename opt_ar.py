@@ -12,6 +12,8 @@ eps0 = 8.8541878128e-12
 e = 1.602176634e-19
 m0 = 9.1093837015e-31
 pi = np.pi
+ITO_GAMMA = 1.5e14
+ITO_M_EFF_REL = 0.35
 
 def nm_to_m(x_nm: np.ndarray) -> np.ndarray:
     return x_nm * 1e-9
@@ -65,7 +67,7 @@ def ito_base_placeholder(wl_nm: np.ndarray) -> np.ndarray:
     """
     return (1.9 + 1j * 0.02) * np.ones_like(wl_nm, dtype=np.complex128)
 
-def ito_doped(N_cm3: float, gamma: float = 1.5e14, m_eff_rel: float = 0.35) -> MaterialFn:
+def ito_doped(N_cm3: float, gamma: float = ITO_GAMMA, m_eff_rel: float = ITO_M_EFF_REL) -> MaterialFn:
     """
     ITO with free-carrier Drude term.
     N_cm3: carrier concentration in cm^-3 (typical ~1e19 .. 5e20)
@@ -101,6 +103,61 @@ def apply_drude(base_nk: np.ndarray, wl_nm: np.ndarray, drude: DrudeParams) -> n
     eps_drude = - wp2 / (omega**2 + 1j * drude.gamma * omega)
     eps = eps_base + eps_drude
     return np.sqrt(eps)
+
+def sheet_resistance_ohm_per_sq(N_cm3: float, t_nm: float, gamma: float = ITO_GAMMA, m_eff_rel: float = ITO_M_EFF_REL) -> float:
+    """
+    Very simplified Drude-DC sheet resistance estimate:
+      sigma ≈ N e^2 / (m_eff * gamma)
+      R_sheet ≈ 1 / (sigma * t)
+
+    NOTE: This is a placeholder engineering constraint.
+    Real ITO uses mobility μ(N) -> sigma = N e μ, so calibrate if needed.
+    """
+    N = N_cm3 * 1e6          # cm^-3 -> m^-3
+    t = t_nm * 1e-9          # nm -> m
+    m_eff = m_eff_rel * m0
+
+    sigma = (N * e**2) / (m_eff * gamma)  # S/m
+    if sigma <= 0 or t <= 0:
+        return np.inf
+    return 1.0 / (sigma * t)
+
+def sheet_resistance_from_mobility(N_cm3: float, t_nm: float, mu_cm2_Vs: float = 30.0) -> float:
+    """
+    Engineering model:
+      sigma = N * e * mu
+      R_sheet = 1 / (sigma * t)
+
+    N_cm3 in cm^-3, t_nm in nm, mu in cm^2/(V s).
+    Typical ITO mobility ballpark: ~10–50 cm^2/Vs (depends strongly on process & N).
+    """
+    N = N_cm3 * 1e6              # cm^-3 -> m^-3
+    t = t_nm * 1e-9              # nm -> m
+    mu = mu_cm2_Vs * 1e-4        # cm^2/Vs -> m^2/Vs
+
+    sigma = N * e * mu           # S/m
+    if sigma <= 0 or t <= 0:
+        return np.inf
+    return 1.0 / (sigma * t)
+
+def sheet_resistance_from_mobility(N_cm3: float, t_nm: float, mu_cm2_Vs: float = 30.0) -> float:
+    """
+    Engineering model:
+      sigma = N * e * mu
+      R_sheet = 1 / (sigma * t)
+
+    N_cm3 in cm^-3, t_nm in nm, mu in cm^2/(V s).
+    Typical ITO mobility ballpark: ~10–50 cm^2/Vs (process-dependent).
+    """
+    N = N_cm3 * 1e6        # cm^-3 -> m^-3
+    t = t_nm * 1e-9        # nm -> m
+    mu = mu_cm2_Vs * 1e-4  # cm^2/Vs -> m^2/Vs
+
+    sigma = N * e * mu     # S/m
+    if sigma <= 0 or t <= 0:
+        return np.inf
+    return 1.0 / (sigma * t)
+
 
 # ----------------------------
 # TMM (multilayer) for TE/TM
@@ -307,6 +364,58 @@ def objective_factory_with_ito_doping(
 
     return obj
 
+def objective_factory_ar_plus_ito_doping(
+    spec: DesignSpec,
+    n_in: MaterialFn,
+    n_sub: MaterialFn,
+    mat1: MaterialFn,  # SiO2
+    mat2: MaterialFn,  # TiO2
+):
+    """
+    Stack: [mat1, mat2, ITO_doped(N)] on Si
+    x = [t1_nm, t2_nm, tITO_nm, log10(N_cm3)]
+    """
+    w = spec.weight_fn(spec.wl_nm)
+
+    def obj(x: np.ndarray) -> float:
+        t1 = float(x[0])
+        t2 = float(x[1])
+        tito = float(x[2])
+        logN = float(x[3])
+        N_cm3 = 10 ** logN
+
+        layers = [
+            (mat1, t1),
+            (mat2, t2),
+            (ito_doped(N_cm3), tito),
+        ]
+
+        R_acc, count = 0.0, 0
+        for ang in spec.angles_deg:
+            for pol in spec.pols:
+                R = reflectance_tmm(spec.wl_nm, ang, pol, n_in, layers, n_sub)
+                R_acc += float(np.trapezoid(R * w, spec.wl_nm))
+                count += 1
+        R_mean = R_acc / max(count, 1)
+
+        thickness_nm = np.array([t1, t2, tito], dtype=float)
+        cost = cost_simple(3, thickness_nm)
+
+        # Electrical constraint (sheet resistance) penalty
+        Rsh = sheet_resistance_from_mobility(N_cm3, tito, mu_cm2_Vs=30.0)
+        Rsh_target = 50.0
+        #penalty_strength = 0.02
+        penalty_strength  = 0.3
+
+        penalty = 0.0
+        if Rsh > Rsh_target:
+            penalty = penalty_strength * (Rsh - Rsh_target) / Rsh_target
+
+        return R_mean + spec.cost_lambda * cost + penalty
+
+
+    return obj
+
 
 # ----------------------------
 # Example: 2-layer AR on Si 
@@ -482,9 +591,75 @@ if __name__ == "__main__":
     N_cm3 = 10 ** logN
     print("Best: t_SiO2[nm]=", t_top, "t_ITO[nm]=", t_ito, "N[cm^-3]=", N_cm3, "obj=", res_ito.fun)
 
+
+    print("\n=== DOPING TEST 2: [SiO2, TiO2, ITO(doped)] on Si ===")
+    obj_ar_ito = objective_factory_ar_plus_ito_doping(spec, n_air, n_si, mat_SiO2, mat_TiO2)
+
+    bounds_ar_ito = [
+        (20.0, 200.0),   # SiO2
+        (10.0, 150.0),   # TiO2
+        #(5.0, 120.0),    # ITO (thin)
+        (1.0, 120.0),    # ITO (allow ultrathin)
+        (19.0, 20.7),    # log10(N_cm3)
+    ]
+
+    res_ar_ito = differential_evolution(
+        obj_ar_ito, bounds=bounds_ar_ito, maxiter=90, popsize=18, tol=1e-4, polish=True
+    )
+    t1, t2, tito, logN = res_ar_ito.x
+    N_cm3 = 10 ** logN
+    print("Best: t_SiO2=", t1, "t_TiO2=", t2, "t_ITO=", tito, "N=", N_cm3, "obj=", res_ar_ito.fun)
+    print("DEBUGGGER")
+    print("R_sheet estimate [Ohm/sq] =", sheet_resistance_from_mobility(N_cm3, tito, mu_cm2_Vs=30.0))
+
+
+    # --- Compare unconstrained vs constrained (manual snapshot of unconstrained from earlier run) ---
+    t1_u = 112.12627644152879
+    t2_u = 57.80009988961256
+    tito_u = 2.261648714838552
+    N_u = 5.0118723362727146e20
+
+    Rsh_u = sheet_resistance_ohm_per_sq(N_u, tito_u)
+
+    # constrained: use current optimized values (t1,t2,tito,N_cm3) from res_ar_ito
+    Rsh_c = sheet_resistance_ohm_per_sq(N_cm3, tito)
+
+    print("\n=== SUMMARY: unconstrained vs constrained ===")
+    print("Unconstrained: t=", [t1_u, t2_u, tito_u], "N=", N_u, "Rsh=", Rsh_u)
+    print("Constrained  : t=", [t1, t2, tito], "N=", N_cm3, "Rsh=", Rsh_c)
+
+    print("\n=== R_sheet sensitivity (unconstrained design) ===")
+    for g in [5e13, 1e14, 1.5e14, 2e14, 5e14]:
+        rsh = sheet_resistance_ohm_per_sq(N_u, tito_u, gamma=g, m_eff_rel=ITO_M_EFF_REL)
+        print(f"gamma={g:.1e}  Rsh={rsh:.2f} ohm/sq")
+
+
+    layers_u = [(mat_SiO2, float(t1_u)), (mat_TiO2, float(t2_u)), (ito_doped(N_u), float(tito_u))]
+    layers_c = [(mat_SiO2, float(t1)),   (mat_TiO2, float(t2)),   (ito_doped(N_cm3), float(tito))]
+
+    R_u = reflectance_tmm(wl, 0.0, "TE", n_air, layers_u, n_si)
+    R_c = reflectance_tmm(wl, 0.0, "TE", n_air, layers_c, n_si)
+
+    plt.figure()
+    plt.plot(wl, R_u, label=f"Unconstrained (Rsh~{Rsh_u:.1f} Ω/sq)")
+    plt.plot(wl, R_c, label=f"Constrained (Rsh~{Rsh_c:.1f} Ω/sq)")
+    plt.xlabel("Wavelength (nm)")
+    plt.ylabel("Reflectance R")
+    plt.title("Impact of electrical constraint on optical design (0° TE)")
+    plt.ylim(0, 1)
+    plt.grid(True)
+    plt.legend()
+    plt.show()
+
+
+
     # Plot compare vs best 2-layer (non-doped) design
     best2 = best_by_L[2]
     stack2_name, t2 = best2[1], best2[2]
+
+
+
+
 
     def stack_from_name(name: str) -> List[MaterialFn]:
         tokens = name.strip("[]").split(", ")
@@ -518,4 +693,5 @@ if __name__ == "__main__":
     plt.grid(True)
     plt.legend()
     plt.show()
+
 
