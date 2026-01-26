@@ -611,18 +611,21 @@ if __name__ == "__main__":
     print("Best: t_SiO2=", t1, "t_TiO2=", t2, "t_ITO=", tito, "N=", N_cm3, "obj=", res_ar_ito.fun)
     print("DEBUGGGER")
     print("R_sheet estimate [Ohm/sq] =", sheet_resistance_from_mobility(N_cm3, tito, mu_cm2_Vs=30.0))
+    # report weighted reflectance for the constrained TCO design
+    Rw_ar_ito = evaluate_weighted_R([mat_SiO2, mat_TiO2, ito_doped(N_cm3)], np.array([t1, t2, tito]))
+    print("Rw (AM1.5G, avg over angles/pols) =", Rw_ar_ito)
 
 
-    # --- Compare unconstrained vs constrained (manual snapshot of unconstrained from earlier run) ---
+    # --- Compare unconstrained vs constrained
     t1_u = 112.12627644152879
     t2_u = 57.80009988961256
     tito_u = 2.261648714838552
     N_u = 5.0118723362727146e20
 
-    Rsh_u = sheet_resistance_ohm_per_sq(N_u, tito_u)
+    Rsh_u = sheet_resistance_from_mobility(N_u, tito_u, mu_cm2_Vs=30.0)
 
     # constrained: use current optimized values (t1,t2,tito,N_cm3) from res_ar_ito
-    Rsh_c = sheet_resistance_ohm_per_sq(N_cm3, tito)
+    Rsh_c = sheet_resistance_from_mobility(N_cm3, tito, mu_cm2_Vs=30.0)
 
     print("\n=== SUMMARY: unconstrained vs constrained ===")
     print("Unconstrained: t=", [t1_u, t2_u, tito_u], "N=", N_u, "Rsh=", Rsh_u)
@@ -651,13 +654,9 @@ if __name__ == "__main__":
     plt.legend()
     plt.show()
 
-
-
     # Plot compare vs best 2-layer (non-doped) design
     best2 = best_by_L[2]
     stack2_name, t2 = best2[1], best2[2]
-
-
 
 
 
